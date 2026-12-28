@@ -64,8 +64,21 @@ func withExtraFields(ctx context.Context, name ProviderName, req *ChatRequest) c
 	return context.WithValue(ctx, extraFieldsCtxKey{}, fields)
 }
 
-// extraFieldsDoer 包装底层 HTTPDoer，在请求 context 携带扩展字段时向 JSON
-// 请求体注入这些顶层字段；未携带字段的请求原样透传。
+// compatHTTPClient 在兼容协议的 HTTP 边界补齐请求字段并记录响应诊断信息。
+func compatHTTPClient(chatProvider ProviderName, next HTTPDoer) HTTPDoer {
+	if next == nil {
+		next = DefaultHTTPClient()
+	}
+	// 向量接口只需公共传输处理，不启用聊天专用的响应采集。
+	if chatProvider == ProviderDeepSeek {
+		next = &deepSeekUsageDoer{next: next}
+	}
+	if providerCapturesSearchSources(chatProvider) {
+		next = &searchCaptureDoer{next: next}
+	}
+	return &extraFieldsDoer{next: next}
+}
+
 type extraFieldsDoer struct {
 	next HTTPDoer
 }
@@ -76,12 +89,23 @@ func (d *extraFieldsDoer) Do(req *http.Request) (*http.Response, error) {
 		return d.send(req)
 	}
 
+	clone, err := extendRequest(req, func(body []byte) ([]byte, error) {
+		return injectExtraFields(body, fields)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return d.send(clone)
+}
+
+// extendRequest 消费并关闭原始请求体，重建长度和重放函数。
+func extendRequest(req *http.Request, transform func([]byte) ([]byte, error)) (*http.Request, error) {
 	body, err := io.ReadAll(req.Body)
 	if err = errors.Join(err, req.Body.Close()); err != nil {
 		return nil, fmt.Errorf("extra fields: read request body: %w", err)
 	}
 
-	injected, err := injectExtraFields(body, fields)
+	injected, err := transform(body)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +117,7 @@ func (d *extraFieldsDoer) Do(req *http.Request) (*http.Response, error) {
 		return io.NopCloser(bytes.NewReader(injected)), nil
 	}
 
-	return d.send(clone)
+	return clone, nil
 }
 
 // send 转发请求到底层 HTTPDoer，统一包装传输层错误。
@@ -103,6 +127,15 @@ func (d *extraFieldsDoer) send(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("http request: %w", err)
 	}
 
+	if info, _ := req.Context().Value(compatResponseKey{}).(*compatResponseInfo); info != nil && resp != nil {
+		info.statusCode, info.status = resp.StatusCode, resp.Status
+		if resp.StatusCode >= http.StatusBadRequest {
+			info.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+			if req.Header.Get("Accept") == "text/event-stream" {
+				info.streamFailure = resp.Body
+			}
+		}
+	}
 	return resp, nil
 }
 
@@ -126,6 +159,10 @@ func injectExtraFields(body []byte, fields map[string]any) ([]byte, error) {
 		return nil, err
 	}
 
+	return appendEncodedFields(body, encoded)
+}
+
+func appendEncodedFields(body, encoded []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return nil, errors.New("extra fields: decode request body: not a JSON object")

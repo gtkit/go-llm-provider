@@ -2,4 +2,4 @@
 package llmprovider
 
 // Version 标识当前模块发布版本。
-const Version = "v2.19.0"
+const Version = "v2.20.0"

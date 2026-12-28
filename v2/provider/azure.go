@@ -51,11 +51,7 @@ func NewAzureOpenAIProvider(cfg AzureOpenAIConfig) (Provider, error) {
 		cfg.APIVersion = defaultAzureAPIVersion
 	}
 	ocfg.APIVersion = cfg.APIVersion
-	if cfg.HTTPClient == nil {
-		ocfg.HTTPClient = DefaultHTTPClient()
-	} else {
-		ocfg.HTTPClient = cfg.HTTPClient
-	}
+	ocfg.HTTPClient = compatHTTPClient(ProviderAzureOpenAI, cfg.HTTPClient)
 	if cfg.ModelMapper != nil {
 		ocfg.AzureModelMapperFunc = cfg.ModelMapper
 	} else {

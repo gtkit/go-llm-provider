@@ -125,11 +125,7 @@ func NewEmbedder(cfg EmbedderConfig) (Embedder, error) {
 	if cfg.BaseURL != "" {
 		ocfg.BaseURL = cfg.BaseURL
 	}
-	if cfg.HTTPClient == nil {
-		ocfg.HTTPClient = DefaultHTTPClient()
-	} else {
-		ocfg.HTTPClient = cfg.HTTPClient
-	}
+	ocfg.HTTPClient = compatHTTPClient("", cfg.HTTPClient)
 
 	return &openaiEmbedder{
 		name:   cfg.Name,
@@ -188,14 +184,16 @@ func (e *openaiEmbedder) Embed(ctx context.Context, req *EmbeddingRequest) (*Emb
 		oReq.Dimensions = *req.Dimensions
 	}
 
+	ctx, info := captureCompatResponse(ctx)
 	resp, err := e.client.CreateEmbeddings(ctx, oReq)
 	if err != nil {
-		return nil, WrapProviderError(e.name, err)
+		return nil, info.wrapError(e.name, err)
 	}
 
+	model = firstString(string(resp.Model), model)
 	out := &EmbeddingResponse{
-		Model:    string(resp.Model),
-		Metadata: metadataFromHeader(e.name, string(resp.Model), resp.Header()),
+		Model:    model,
+		Metadata: info.metadata(e.name, model, resp.Header()),
 		Usage: Usage{
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,

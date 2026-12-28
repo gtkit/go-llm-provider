@@ -428,6 +428,9 @@ func (p *geminiProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatRespo
 		return nil, err
 	}
 
+	if len(resp.Candidates) > 0 && resp.primary() == nil {
+		return nil, errors.New("gemini: missing candidate at index 0")
+	}
 	parsed, err := geminiResponseContent(resp)
 	if err != nil {
 		return nil, err
@@ -720,7 +723,7 @@ func parseRetryAfter(v string) time.Duration {
 		return 0
 	}
 	if secs, err := strconv.Atoi(v); err == nil {
-		if secs <= 0 {
+		if secs <= 0 || int64(secs) > int64((1<<63-1)/time.Second) {
 			return 0
 		}
 		return time.Duration(secs) * time.Second
@@ -839,6 +842,7 @@ func recvAnthropicStreamChunk(reader *sseReader, state *anthropicStreamState) (*
 // grounding 对流上出现的各次 groundingMetadata 做去重合并
 // （Gemini 未承诺快照的累积语义，合并可兼容累积与增量两种形态）。
 type geminiStreamState struct {
+	finished  bool
 	usage     geminiUsage
 	grounding *geminiGroundingMetadata
 }
@@ -867,7 +871,7 @@ func geminiStreamChunk(data []byte, state *geminiStreamState) (*StreamChunk, boo
 	if err := json.Unmarshal(data, &event); err != nil {
 		return nil, false, errSkipNativeStreamEvent
 	}
-	// usageMetadata 随流累计更新，最终值随 FinishReason 非空的 chunk 给出。
+	// 除结束帧外，还要保留候选结束后独立到达的用量快照。
 	if event.UsageMetadata != (geminiUsage{}) {
 		state.usage = event.UsageMetadata
 	}
@@ -881,8 +885,9 @@ func geminiStreamChunk(data []byte, state *geminiStreamState) (*StreamChunk, boo
 	if len(parsed.ToolCalls) > 0 {
 		parsed.FinishReason = "tool_calls"
 	}
-	// 只携带思考摘要的事件也必须下发，否则 ReasoningDelta 会被整块丢弃。
-	if parsed.Text == "" && parsed.Reasoning == "" && parsed.FinishReason == "" && len(parsed.Parts) == 0 {
+	// 保留仅含思考的分片；零号候选结束后，其他候选仍可能携带最终用量。
+	usageTail := state.finished && event.UsageMetadata != (geminiUsage{})
+	if !usageTail && parsed.Text == "" && parsed.Reasoning == "" && parsed.FinishReason == "" && len(parsed.Parts) == 0 {
 		return nil, false, errSkipNativeStreamEvent
 	}
 	chunk := &StreamChunk{
@@ -893,7 +898,8 @@ func geminiStreamChunk(data []byte, state *geminiStreamState) (*StreamChunk, boo
 		Parts:          parsed.Parts,
 		ToolCalls:      toolCallDeltas(parsed.ToolCalls),
 	}
-	if parsed.FinishReason != "" {
+	if parsed.FinishReason != "" || usageTail {
+		state.finished = true
 		chunk.Usage = usageFromGemini(state.usage)
 		chunk.Search = applyGeminiGrounding(state.grounding, &chunk.Usage)
 	}

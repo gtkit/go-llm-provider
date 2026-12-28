@@ -90,14 +90,17 @@ type compatSearchItem struct {
 // 顶层示例，Chat 路径与流式的落点未经实测，因此三处都查而不是认定其一。
 type compatSearchEnvelope struct {
 	SearchResult []compatSearchItem `json:"search_result"`
-	Choices      []struct {
-		Message struct {
-			SearchResult []compatSearchItem `json:"search_result"`
-		} `json:"message"`
-		Delta struct {
-			SearchResult []compatSearchItem `json:"search_result"`
-		} `json:"delta"`
-	} `json:"choices"`
+	Choices      []searchChoice     `json:"choices"`
+}
+
+type searchChoice struct {
+	Index   int `json:"index"`
+	Message struct {
+		SearchResult []compatSearchItem `json:"search_result"`
+	} `json:"message"`
+	Delta struct {
+		SearchResult []compatSearchItem `json:"search_result"`
+	} `json:"delta"`
 }
 
 // scanSearchSources 从一段 JSON 中取出搜索来源。解析失败、字段缺失或形状不符
@@ -108,15 +111,17 @@ func scanSearchSources(body []byte) []SearchSource {
 		return nil
 	}
 	items := envelope.SearchResult
-	for _, choice := range envelope.Choices {
-		if len(items) > 0 {
-			break
+	if len(envelope.Choices) != 0 {
+		choice := primaryCandidate(envelope.Choices, func(c *searchChoice) int { return c.Index })
+		if choice == nil {
+			return nil
 		}
-		if len(choice.Message.SearchResult) > 0 {
+		if len(items) == 0 {
 			items = choice.Message.SearchResult
-			continue
 		}
-		items = choice.Delta.SearchResult
+		if len(items) == 0 {
+			items = choice.Delta.SearchResult
+		}
 	}
 	if len(items) == 0 {
 		return nil

@@ -261,7 +261,7 @@ type ChatRequest struct {
 	// Seed 在供应商支持时请求确定性采样。
 	Seed *int
 
-	// CandidateCount 在供应商支持时请求返回多个候选回复。
+	// CandidateCount 在供应商支持时请求多个候选。单结果接口只返回索引零的内容，用量为整次请求的统计。
 	CandidateCount int
 
 	// Thinking controls provider-specific reasoning behavior.
@@ -797,21 +797,7 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 	if cfg.OrgID != "" {
 		ocfg.OrgID = cfg.OrgID
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = DefaultHTTPClient()
-	}
-	if cfg.Name == ProviderDeepSeek {
-		httpClient = &deepSeekUsageDoer{next: httpClient}
-	}
-	if providerCapturesSearchSources(cfg.Name) {
-		// 该平台会在响应体里带回内建搜索的来源，而 go-openai 只解码它认识的
-		// 字段，需要在 HTTP 层旁路取出（见 respfields.go）。
-		httpClient = &searchCaptureDoer{next: httpClient}
-	}
-	// 所有兼容平台均需补回 SDK 省略的显式零值；同时承载平台扩展字段。
-	httpClient = &extraFieldsDoer{next: httpClient}
-	ocfg.HTTPClient = httpClient
+	ocfg.HTTPClient = compatHTTPClient(cfg.Name, cfg.HTTPClient)
 
 	return &openaiProvider{
 		name:                     cfg.Name,
@@ -838,6 +824,16 @@ func (p *openaiProvider) Name() ProviderName {
 	return p.name
 }
 
+// chatContext 统一设置两种调用方式的请求扩展和搜索来源采集。
+func (p *openaiProvider) chatContext(ctx context.Context, req *ChatRequest, stream bool) (context.Context, *searchCapture) {
+	ctx = withExtraFields(ctx, p.name, req)
+	if !needsSearchCapture(p.name, req) {
+		return ctx, nil
+	}
+	capture := newSearchCapture(stream)
+	return withSearchCapture(ctx, capture), capture
+}
+
 func (p *openaiProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
 	if p == nil {
 		return nil, ErrNilProvider
@@ -851,32 +847,31 @@ func (p *openaiProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatRespo
 		return nil, err
 	}
 
-	ctx = withExtraFields(ctx, p.name, req)
-	var capture *searchCapture
-	if needsSearchCapture(p.name, req) {
-		capture = newSearchCapture(false)
-		ctx = withSearchCapture(ctx, capture)
-	}
+	ctx, capture := p.chatContext(ctx, req, false)
 	var cache *deepSeekUsageCapture
 	if p.name == ProviderDeepSeek {
 		cache = &deepSeekUsageCapture{}
 		ctx = context.WithValue(ctx, deepSeekUsageKey{}, cache)
 	}
+	ctx, info := captureCompatResponse(ctx)
 	resp, err := p.client.CreateChatCompletion(ctx, oReq)
 	if err != nil {
-		return nil, WrapProviderError(p.name, err)
+		return nil, info.wrapError(p.name, err)
 	}
 
 	if len(resp.Choices) == 0 {
 		return nil, fmt.Errorf("[%s] empty choices in response", p.name)
 	}
 
-	choice := resp.Choices[0]
+	choice := primaryCandidate(resp.Choices, func(c *openai.ChatCompletionChoice) int { return c.Index })
+	if choice == nil {
+		return nil, fmt.Errorf("[%s] missing choice at index 0", p.name)
+	}
 	chatResp := &ChatResponse{
 		Content:      completionText(choice.Message),
 		Reasoning:    choice.Message.ReasoningContent,
 		FinishReason: string(choice.FinishReason),
-		Metadata:     metadataFromHeader(p.name, resp.Model, resp.Header()),
+		Metadata:     info.metadata(p.name, firstString(resp.Model, oReq.Model), resp.Header()),
 		Usage:        usageFromOpenAI(resp.Usage),
 		Search:       compatSearchMetadata(p.name, req, capture),
 	}
@@ -921,19 +916,16 @@ func (p *openaiProvider) ChatStream(ctx context.Context, req *ChatRequest) (*Str
 		oReq.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
 	}
 
-	ctx = withExtraFields(ctx, p.name, req)
-	var capture *searchCapture
-	if needsSearchCapture(p.name, req) {
-		capture = newSearchCapture(true)
-		ctx = withSearchCapture(ctx, capture)
-	}
+	ctx, capture := p.chatContext(ctx, req, true)
+	ctx, info := captureCompatResponse(ctx)
 	stream, err := p.client.CreateChatCompletionStream(ctx, oReq)
 	if err != nil {
-		return nil, WrapProviderError(p.name, err)
+		return nil, info.wrapError(p.name, err)
 	}
 
+	var tools completionToolIndices
 	return NewStreamReaderWithMetadata(func() (*StreamChunk, error) {
-		chunk, err := readCompletionChunk(stream, p.name)
+		chunk, err := readCompletionChunk(stream, p.name, &tools)
 		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
 		}
@@ -945,44 +937,7 @@ func (p *openaiProvider) ChatStream(ctx context.Context, req *ChatRequest) (*Str
 			chunk.Search = compatSearchMetadata(p.name, req, capture)
 		}
 		return chunk, nil
-	}, stream.Close, metadataFromHeader(p.name, oReq.Model, stream.Header())), nil
-}
-
-// openaiStreamChunk 将 go-openai 的流式响应帧映射为统一 StreamChunk。
-func openaiStreamChunk(resp openai.ChatCompletionStreamResponse) *StreamChunk {
-	chunk := &StreamChunk{Model: resp.Model}
-	if resp.Usage != nil {
-		chunk.Usage = usageFromOpenAI(*resp.Usage)
-	}
-	if len(resp.Choices) == 0 {
-		return chunk
-	}
-
-	delta := resp.Choices[0].Delta
-	chunk.Delta = delta.Content
-	chunk.ReasoningDelta = delta.ReasoningContent
-	chunk.FinishReason = string(resp.Choices[0].FinishReason)
-
-	// 映射流式 tool call delta
-	if len(delta.ToolCalls) > 0 {
-		chunk.ToolCalls = make([]ToolCallDelta, 0, len(delta.ToolCalls))
-		for i, tc := range delta.ToolCalls {
-			// 同帧多个调用省略索引时用数组位置，明确索引始终优先。
-			d := ToolCallDelta{
-				Index: i,
-				ID:    tc.ID,
-				Function: FunctionCallDelta{
-					Name:      tc.Function.Name,
-					Arguments: tc.Function.Arguments,
-				},
-			}
-			if tc.Index != nil {
-				d.Index = *tc.Index
-			}
-			chunk.ToolCalls = append(chunk.ToolCalls, d)
-		}
-	}
-	return chunk
+	}, stream.Close, info.metadata(p.name, oReq.Model, stream.Header())), nil
 }
 
 func (p *openaiProvider) buildRequest(req *ChatRequest) (openai.ChatCompletionRequest, error) {

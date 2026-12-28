@@ -138,6 +138,7 @@ type geminiResponse struct {
 }
 
 type geminiCandidate struct {
+	Index             int                      `json:"index"`
 	Content           geminiContent            `json:"content"`
 	FinishReason      string                   `json:"finishReason"`
 	GroundingMetadata *geminiGroundingMetadata `json:"groundingMetadata"`
@@ -162,15 +163,16 @@ type geminiGroundingWeb struct {
 	Title string `json:"title"`
 }
 
-// geminiGrounding 返回响应中第一个携带搜索查询的 groundingMetadata，
-// 未触发 grounding 时返回 nil。
+func (resp geminiResponse) primary() *geminiCandidate {
+	return primaryCandidate(resp.Candidates, func(c *geminiCandidate) int { return c.Index })
+}
+
 func geminiGrounding(resp geminiResponse) *geminiGroundingMetadata {
-	for _, candidate := range resp.Candidates {
-		if candidate.GroundingMetadata != nil && len(candidate.GroundingMetadata.WebSearchQueries) > 0 {
-			return candidate.GroundingMetadata
-		}
+	candidate := resp.primary()
+	if candidate == nil || candidate.GroundingMetadata == nil || len(candidate.GroundingMetadata.WebSearchQueries) == 0 {
+		return nil
 	}
-	return nil
+	return candidate.GroundingMetadata
 }
 
 // applyGeminiGrounding 把 grounding 结果写入 usage（双口径：query 数与
@@ -671,10 +673,10 @@ type geminiParsedContent struct {
 
 func geminiResponseContent(resp geminiResponse) (geminiParsedContent, error) {
 	var out geminiParsedContent
-	if len(resp.Candidates) == 0 {
+	candidate := resp.primary()
+	if candidate == nil {
 		return out, nil
 	}
-	candidate := resp.Candidates[0]
 	var text strings.Builder
 	var thought strings.Builder
 	for _, part := range candidate.Content.Parts {

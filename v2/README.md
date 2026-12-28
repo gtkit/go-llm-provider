@@ -13,6 +13,7 @@ Go 语言统一多模型 LLM 调用库。一套代码接入 OpenAI 以及 DeepSe
 - 预置了各平台的 BaseURL 和推荐模型，传个 APIKey 就能用
 - 统一的 `Provider` 接口，业务代码不需要关心底层是哪个平台
 - 支持非流式和流式两种调用模式
+- 聊天和 Embedding 可以共用 `NewRequestClient`，按服务附加固定请求头和 JSON 顶层扩展字段
 - Tool Use / Function Calling 协议：声明工具、接收调用、回传结果，执行由应用管理
 - 厂商原生联网搜索工具透传（`WebSearchTool`，映射 Anthropic / Gemini / OpenAI Responses 三条原生路径，以及智谱与百炼两个 OpenAI 兼容平台），搜索用量进入统一 Usage
 - OpenAI 兼容 Files API 文件管理（`FileService`：上传 / 内容抽取 / 删除），覆盖 Moonshot、通义千问、智谱的文档问答流程
@@ -32,7 +33,8 @@ llm-provider/
 │   ├── presets.go             # 各平台预设配置（BaseURL + Chat/Embedding 默认模型）
 │   ├── helpers.go             # Chat 便捷函数：SimpleChat、CollectStream
 │   ├── stream_response.go     # 流式响应聚合与工具参数合并
-│   ├── completion_response.go # 兼容接口的文本和流内错误解析
+│   ├── completion_response.go # 兼容接口的候选隔离、文本块与工具分片解析
+│   ├── request_client.go      # 可选请求头和扩展字段校验
 │   ├── deepseek_usage.go      # DeepSeek 缓存命中量补充
 │   ├── reasoning.go           # Thinking 结构与推理模式常量
 │   ├── compat_thinking.go     # DeepSeek / 智谱 / Kimi / 方舟共享的顶层 thinking 扩展字段映射
@@ -249,9 +251,45 @@ if err != nil {
 }
 ```
 
+### 可选的公共请求扩展
+
+`NewRequestClient` 在原有 HTTP 请求上追加配置。只在服务明确接受扩展时启用。下例中两个端点接受相同的请求头和字段，可以复用同一个客户端。
+
+```go
+func setupModels(useModels func(provider.Provider, provider.Embedder) error) error {
+    client, err := provider.NewRequestClient(nil,
+        map[string]string{"X-Project": "office"},
+        map[string]any{"metadata": map[string]string{"source": "document"}},
+    )
+    if err != nil {
+        return err
+    }
+    baseURL := "https://models.example.com/v1"
+    key := os.Getenv("MODEL_API_KEY")
+    chat, err := provider.NewProvider(provider.ProviderConfig{
+        Name: "office", BaseURL: baseURL, APIKey: key, Model: "chat", HTTPClient: client,
+    })
+    if err != nil {
+        return err
+    }
+    emb, err := provider.NewEmbedder(provider.EmbedderConfig{
+        Name: "office", BaseURL: baseURL, APIKey: key, Model: "embedding", HTTPClient: client,
+    })
+    if err != nil {
+        return err
+    }
+    // 将聊天和向量客户端交给应用保存，按需调用。
+    return useModels(chat, emb)
+}
+```
+
+- 参数依次为底层 `HTTPDoer`、请求头、JSON 顶层字段。底层传入 `nil` 时使用默认客户端，携带扩展时禁止自动重定向。请求头和扩展字段均可传 `nil`。配置在构造时冻结。底层支持并发时可以并发调用。
+- 只对可信目标使用扩展。显式填写 `BaseURL`，避免自定义服务地址留空时使用 OpenAI 默认地址。自定义客户端应限制敏感请求头随重定向转发。不同服务需要不同参数时分别构造，底层传输仍可复用。
+- 不允许覆盖认证及传输控制头、模型、输入、工具、流式选项和其他受管字段。与实际请求中的既有头或厂商字段重名时，发送前返回可用 `errors.Is(err, provider.ErrInvalidRequest)` 识别的错误。请勿直接传入未经校验的外部参数。
+
 ### 方式三：走网关 / 代理覆盖 Host
 
-内置平台的流量要经过自建网关、企业代理或中转服务时，保留原来的 `ProviderName`，只把 `BaseURL` 换成网关地址即可。`Name` 不变，平台能力判定与平台专属字段注入（如火山方舟的 `thinking`）照旧生效。
+上游透明转发且保留原厂协议时，保留原来的 `ProviderName`，只把 `BaseURL` 换成网关地址即可。`Name` 不变，平台能力判定与平台专属字段注入（如火山方舟的 `thinking`）照旧生效。
 
 ```go
 preset := provider.AllPresets()[provider.ProviderDeepSeek] // 复用预设的默认模型
@@ -265,7 +303,7 @@ p, err := provider.NewProvider(provider.ProviderConfig{
 if err != nil {
     log.Fatal(err)
 }
-reg.Register(p)
+// 应用保存 p，后续调用 p.Chat 或 p.ChatStream。
 ```
 
 Claude / Gemini 走网关用原生构造函数的同名字段：
@@ -607,7 +645,7 @@ resp, err := p.Chat(ctx, &provider.ChatRequest{
     },
     MaxTokens:   1024,
     Temperature: &temp,
-    CandidateCount: 2, // 请求多个候选，provider 不支持时可能忽略或返回错误
+    CandidateCount: 2, // 请求多个候选时，单结果接口仅返回零号候选，费用可能覆盖全部候选
 })
 
 fmt.Println("回复:", resp.Content)
@@ -743,8 +781,9 @@ default:
 }
 ```
 
+- OpenAI 兼容接口和 Gemini 按候选索引零隔离正文、工具、推理及结束原因。省略索引按零处理，上游并行返回多个候选时必须提供索引。用量统计覆盖整次请求。兼容接口会按顺序提取字符串或内容数组中的文本。
 - 回调按顺序同步接收非空正文。推理文本进入 `Reasoning`，签名与加密块进入 `ThinkingBlocks`。聚合结果保留 `Parts`、`Search`、响应元数据和最后一个非空模型名。
-- 同一轮工具调用按索引合并，支持交错和稀疏索引。兼容接口同帧省略索引时按数组位置处理。跨帧并行调用需要稳定索引，负索引或同一索引的标识冲突会返回错误。工具参数保留原始字符串，应用负责校验。
+- 同一轮工具调用按索引合并，支持交错和稀疏索引。兼容接口省略工具索引时优先按已知 ID 匹配，同帧多工具初次出现可按数组位置处理。后续无标识的并行分片只有完整覆盖连续索引且顺序一致时才能沿用位置。归属不明、负索引或标识冲突会返回错误。工具参数保留原始字符串，应用负责校验。
 - 收到结束原因后继续读到 EOF，采用最后一个非零用量快照。缺少结束原因时返回 `io.ErrUnexpectedEOF`。截断、过滤等原因保留在 `FinishReason`，由调用方判断能否使用。已有 `CollectStream` 和 `CollectStreamResult` 保持原来的结束条件和回调约定。
 - 读取、回调、取消或关闭失败时返回空响应和错误，已输出的文字无法撤回。可用 `errors.Is` 识别回调与关闭错误。回调应自行控制阻塞时间。
 - 兼容范围由接口协议决定。离线回放覆盖 DeepSeek、千问、智谱、千帆、方舟、硅基流动和 Moonshot 的兼容路径。混元、MiniMax 以自定义名称回放同一组 Chat Completions 样本，未验证厂商原生协议或线上模型。
@@ -1856,7 +1895,7 @@ resp, err := retrying.Chat(ctx, req)
 
 `Retry-After`：当供应商在 429 / 503 响应里返回 `Retry-After` 头时，重试会**优先采用它建议的等待时长**，否则回退到上面的退避函数。该值通过 `ProviderError.RetryAfter` 暴露。
 
-> 限制：`Retry-After` 仅对**原生 HTTP provider**（Claude / Gemini / Ollama）生效。OpenAI 兼容路径复用 `sashabaranov/go-openai`，其错误类型不暴露响应头，无法读取 `Retry-After`，这类 provider 会回退到退避策略（建议配 `ExponentialBackoffWithJitter`）。
+> 原生 HTTP、OpenAI 兼容聊天（含开流）及向量接口都会保留有效的 `Retry-After`。读取该字段不会自动发起重试。兼容路径的成功响应元数据保留 HTTP 状态，服务端未返回模型名时使用实际请求的模型。
 
 > 生产注意（重复计费风险）：重试与降级是 **at-least-once** 语义。当供应商已处理请求、但响应在网络中丢失（服务端已产生用量，客户端超时未收到）时，重试会再次发起真实调用，造成供应商侧重复执行与重复计费——Chat Completions 类接口通常不提供幂等键，本库无法在客户端去重。成本敏感场景应保守设置 `MaxAttempts` 与请求超时，并以供应商账单为准做对账。
 

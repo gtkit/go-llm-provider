@@ -53,8 +53,7 @@ type ProviderError struct {
 	RawParam   string
 	Retryable  bool
 	// RetryAfter 是供应商通过 Retry-After 响应头建议的重试等待时长，0 表示未提供。
-	// 仅原生 HTTP provider（Claude / Gemini / Ollama）会填充；OpenAI 兼容路径受限于
-	// go-openai 不暴露响应头，无法获取，保持为 0 并回退到退避策略。
+	// 原生 HTTP、兼容聊天及向量接口可填充。未提供时重试中间件使用退避策略。
 	RetryAfter time.Duration
 	Message    string
 	Cause      error
