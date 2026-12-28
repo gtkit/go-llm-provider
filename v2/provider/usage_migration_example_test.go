@@ -10,12 +10,14 @@ import (
 	"github.com/gtkit/go-llm-provider/v2/provider"
 )
 
-type businessCallKey struct{}
-type businessCall struct {
-	id     string
-	userID int64
-	once   sync.Once
-}
+type (
+	businessCallKey struct{}
+	businessCall    struct {
+		id     string
+		userID int64
+		once   sync.Once
+	}
+)
 
 type businessExampleProvider struct{}
 
@@ -23,6 +25,7 @@ func (businessExampleProvider) Name() provider.ProviderName { return provider.Pr
 func (businessExampleProvider) Chat(context.Context, *provider.ChatRequest) (*provider.ChatResponse, error) {
 	return &provider.ChatResponse{Content: "ok", Usage: provider.Usage{TotalTokens: 3}}, nil
 }
+
 func (businessExampleProvider) ChatStream(context.Context, *provider.ChatRequest) (*provider.StreamReader, error) {
 	return nil, provider.ErrUnsupportedCapability
 }

@@ -801,6 +801,9 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 	if httpClient == nil {
 		httpClient = DefaultHTTPClient()
 	}
+	if cfg.Name == ProviderDeepSeek {
+		httpClient = &deepSeekUsageDoer{next: httpClient}
+	}
 	if providerCapturesSearchSources(cfg.Name) {
 		// 该平台会在响应体里带回内建搜索的来源，而 go-openai 只解码它认识的
 		// 字段，需要在 HTTP 层旁路取出（见 respfields.go）。
@@ -854,6 +857,11 @@ func (p *openaiProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatRespo
 		capture = newSearchCapture(false)
 		ctx = withSearchCapture(ctx, capture)
 	}
+	var cache *deepSeekUsageCapture
+	if p.name == ProviderDeepSeek {
+		cache = &deepSeekUsageCapture{}
+		ctx = context.WithValue(ctx, deepSeekUsageKey{}, cache)
+	}
 	resp, err := p.client.CreateChatCompletion(ctx, oReq)
 	if err != nil {
 		return nil, WrapProviderError(p.name, err)
@@ -865,12 +873,16 @@ func (p *openaiProvider) Chat(ctx context.Context, req *ChatRequest) (*ChatRespo
 
 	choice := resp.Choices[0]
 	chatResp := &ChatResponse{
-		Content:      choice.Message.Content,
+		Content:      completionText(choice.Message),
 		Reasoning:    choice.Message.ReasoningContent,
 		FinishReason: string(choice.FinishReason),
 		Metadata:     metadataFromHeader(p.name, resp.Model, resp.Header()),
 		Usage:        usageFromOpenAI(resp.Usage),
 		Search:       compatSearchMetadata(p.name, req, capture),
+	}
+
+	if cache != nil {
+		applyDeepSeekCache(&chatResp.Usage, cache.body)
 	}
 
 	// 映射 tool calls
@@ -921,20 +933,19 @@ func (p *openaiProvider) ChatStream(ctx context.Context, req *ChatRequest) (*Str
 	}
 
 	return NewStreamReaderWithMetadata(func() (*StreamChunk, error) {
-		resp, err := stream.Recv()
+		chunk, err := readCompletionChunk(stream, p.name)
 		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
 		}
 		if err != nil {
 			return nil, WrapProviderError(p.name, err)
 		}
-		chunk := openaiStreamChunk(resp)
 		// 搜索元数据只随终止 chunk 透出，与 StreamChunk.Search 的既有契约一致。
 		if chunk.FinishReason != "" {
 			chunk.Search = compatSearchMetadata(p.name, req, capture)
 		}
 		return chunk, nil
-	}, stream.Close, metadataFromHeader(p.name, req.Model, stream.Header())), nil
+	}, stream.Close, metadataFromHeader(p.name, oReq.Model, stream.Header())), nil
 }
 
 // openaiStreamChunk 将 go-openai 的流式响应帧映射为统一 StreamChunk。
@@ -955,9 +966,11 @@ func openaiStreamChunk(resp openai.ChatCompletionStreamResponse) *StreamChunk {
 	// 映射流式 tool call delta
 	if len(delta.ToolCalls) > 0 {
 		chunk.ToolCalls = make([]ToolCallDelta, 0, len(delta.ToolCalls))
-		for _, tc := range delta.ToolCalls {
+		for i, tc := range delta.ToolCalls {
+			// 同帧多个调用省略索引时用数组位置，明确索引始终优先。
 			d := ToolCallDelta{
-				ID: tc.ID,
+				Index: i,
+				ID:    tc.ID,
 				Function: FunctionCallDelta{
 					Name:      tc.Function.Name,
 					Arguments: tc.Function.Arguments,

@@ -38,9 +38,7 @@ func TestDeepSeekSmoke(t *testing.T) {
 	assert.NotZero(t, resp.Usage.TotalTokens)
 }
 
-// TestDeepSeekCacheUsageSmoke 是 S-03 依赖预检：确认 DeepSeek 是否通过标准
-// prompt_tokens_details.cached_tokens 回传缓存命中量（go-openai 只解析标准字段，
-// DeepSeek 专有的 prompt_cache_hit_tokens 拿不到）。
+// TestDeepSeekCacheUsageSmoke 检查统一用量是否记录了标准或专有字段提供的命中量。
 // 同一长 prompt 连续调用两次，第二次预期命中 DeepSeek 自动缓存（命中粒度 64 token）。
 func TestDeepSeekCacheUsageSmoke(t *testing.T) {
 	apiKey := os.Getenv("DEEPSEEK_API_KEY")
@@ -72,12 +70,11 @@ func TestDeepSeekCacheUsageSmoke(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, second.Usage.TotalTokens)
 
-	// 预检结论：CacheReadTokens > 0 说明 DeepSeek 回传了标准 cached_tokens 字段，
-	// 现有映射即可覆盖，无需自建响应体二次解析。
-	t.Logf("S-03 预检结论：第二次调用 PromptTokens=%d CacheReadTokens=%d（>0 表示标准字段可用）",
+	// 两种来源都可能产生非零统计，不能据此反推平台返回了哪个字段。
+	t.Logf("第二次调用 PromptTokens=%d CacheReadTokens=%d",
 		second.Usage.PromptTokens, second.Usage.CacheReadTokens)
 	if second.Usage.CacheReadTokens == 0 {
-		t.Log("警告：未观测到标准 cached_tokens——可能 DeepSeek 仅回专有字段（需决策二次解析），也可能本次未命中缓存，请重跑确认")
+		t.Log("本次没有观测到缓存命中量")
 	}
 }
 

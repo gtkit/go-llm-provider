@@ -11,7 +11,7 @@ import (
 
 type geminiRequest struct {
 	Contents          []geminiContent         `json:"contents,omitempty"`
-	SystemInstruction geminiContent           `json:"systemInstruction,omitempty"`
+	SystemInstruction geminiContent           `json:"systemInstruction"`
 	GenerationConfig  *geminiGenerationConfig `json:"generationConfig,omitempty"`
 	Tools             []geminiTool            `json:"tools,omitempty"`
 	ToolConfig        *geminiToolConfig       `json:"toolConfig,omitempty"`
@@ -299,7 +299,7 @@ type geminiEmbedding struct {
 
 type geminiCountTokensRequest struct {
 	Contents          []geminiContent `json:"contents,omitempty"`
-	SystemInstruction geminiContent   `json:"systemInstruction,omitempty"`
+	SystemInstruction geminiContent   `json:"systemInstruction"`
 }
 
 type geminiCountTokensResponse struct {

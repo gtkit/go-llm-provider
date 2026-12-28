@@ -1,5 +1,5 @@
-// Package llmprovider exposes module-level metadata.
+// Package llmprovider 提供 v2 模块版本信息。
 package llmprovider
 
-// Version is the released module version.
-const Version = "v2.18.0"
+// Version 标识当前模块发布版本。
+const Version = "v2.19.0"

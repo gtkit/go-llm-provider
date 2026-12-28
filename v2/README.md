@@ -31,6 +31,9 @@ llm-provider/
 │   ├── files.go               # FileService：OpenAI 兼容 Files API（上传/抽取/删除）
 │   ├── presets.go             # 各平台预设配置（BaseURL + Chat/Embedding 默认模型）
 │   ├── helpers.go             # Chat 便捷函数：SimpleChat、CollectStream
+│   ├── stream_response.go     # 流式响应聚合与工具参数合并
+│   ├── completion_response.go # 兼容接口的文本和流内错误解析
+│   ├── deepseek_usage.go      # DeepSeek 缓存命中量补充
 │   ├── reasoning.go           # Thinking 结构与推理模式常量
 │   ├── compat_thinking.go     # DeepSeek / 智谱 / Kimi / 方舟共享的顶层 thinking 扩展字段映射
 │   ├── compat_qwen.go         # 百炼专属映射（顶层 enable_thinking / thinking_budget）
@@ -716,6 +719,36 @@ result, err := provider.CollectStreamResult(ctx, p, req, func(delta string) {
 })
 // result.Content / result.Reasoning / result.FinishReason / result.Usage
 ```
+
+#### CollectStreamResponse — 流式接收并返回 ChatResponse
+
+希望流式和非流式共用同一段结果处理代码时，使用 `CollectStreamResponse`。它只发起一轮流式请求，返回值与 `p.Chat` 相同。调用方负责设置上下文超时，按需要提供正文回调。传入 `nil` 可以只收集结果。
+
+```go
+reply, err := provider.CollectStreamResponse(ctx, p, req, func(delta string) error {
+    _, writeErr := io.WriteString(w, delta)
+    return writeErr
+})
+if err != nil {
+    return err
+}
+switch reply.FinishReason {
+case "stop":
+    fmt.Println(reply.Usage.TotalTokens)
+case "tool_calls":
+    // 将完整的助手消息加入下一轮，具体工具由应用校验并执行。
+    req.Messages = append(req.Messages, reply.AssistantMessage())
+default:
+    return fmt.Errorf("模型结束原因 %s", reply.FinishReason)
+}
+```
+
+- 回调按顺序同步接收非空正文。推理文本进入 `Reasoning`，签名与加密块进入 `ThinkingBlocks`。聚合结果保留 `Parts`、`Search`、响应元数据和最后一个非空模型名。
+- 同一轮工具调用按索引合并，支持交错和稀疏索引。兼容接口同帧省略索引时按数组位置处理。跨帧并行调用需要稳定索引，负索引或同一索引的标识冲突会返回错误。工具参数保留原始字符串，应用负责校验。
+- 收到结束原因后继续读到 EOF，采用最后一个非零用量快照。缺少结束原因时返回 `io.ErrUnexpectedEOF`。截断、过滤等原因保留在 `FinishReason`，由调用方判断能否使用。已有 `CollectStream` 和 `CollectStreamResult` 保持原来的结束条件和回调约定。
+- 读取、回调、取消或关闭失败时返回空响应和错误，已输出的文字无法撤回。可用 `errors.Is` 识别回调与关闭错误。回调应自行控制阻塞时间。
+- 兼容范围由接口协议决定。离线回放覆盖 DeepSeek、千问、智谱、千帆、方舟、硅基流动和 Moonshot 的兼容路径。混元、MiniMax 以自定义名称回放同一组 Chat Completions 样本，未验证厂商原生协议或线上模型。
+- DeepSeek 优先采用标准缓存统计。缺少标准字段时，读取 [DeepSeek 的缓存命中字段](https://api-docs.deepseek.com/guides/kv_cache/) `usage.prompt_cache_hit_tokens`。非流式额外采集的响应体最多为 1 MiB，超过后仅使用 SDK 的标准用量，正文仍完整读取。
 
 ## Tool Use / Function Calling
 
@@ -2594,6 +2627,7 @@ type TokenCountResponse struct {
 provider.SimpleChat(ctx, p, "你好")                           // 一问一答
 provider.SimpleChatWithSystem(ctx, p, "你是助手", "你好")       // 带 system prompt
 provider.CollectStream(ctx, p, req, onChunkFn)                // 流式收集+回调
+provider.CollectStreamResponse(ctx, p, req, onDelta)           // 返回完整 ChatResponse，回调可返回错误
 provider.DefaultHTTPClient()                                  // 默认传输层超时 HTTP 客户端
 provider.NewIdleTimeoutDoer(next, timeout)                    // 响应体读取空闲超时
 provider.WithRetry(p, provider.RetryOptions{...})             // 为 Chat / ChatStream 创建阶段添加重试
